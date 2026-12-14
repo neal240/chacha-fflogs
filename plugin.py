@@ -6,11 +6,12 @@ import time
 from collections import OrderedDict
 
 import aiohttp
-from maibot_sdk import Field, HookHandler, MaiBotPlugin, PluginConfigBase
+from maibot_sdk import Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import HookMode, HookOrder
 
 from .commands import Bindings, Commands, MAX_CACHE_SECONDS, QQ, parse
 from .fflogs import Client, QueryError, load_raids
+from .review import Request, Reviews, ReviewSettings
 
 API = "maibot-team.snowluma-adapter.adapter.snowluma."
 PASS = {"action": "continue"}
@@ -21,7 +22,7 @@ class Settings(PluginConfigBase):
     __ui_label__ = "查询范围与频率"
 
     enabled: bool = Field(default=True, description="启用战绩查询", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.1.1", description="配置版本", json_schema_extra={"label": "配置版本"})
+    config_version: str = Field(default="1.2.0", description="配置版本", json_schema_extra={"label": "配置版本"})
     all_groups: bool = Field(
         default=True, description="开启后允许所有已接入的群使用指令",
         json_schema_extra={"label": "开放所有群聊", "hint": "关闭后只允许下方列出的群使用。留空则所有群都不能用。"})
@@ -44,7 +45,7 @@ class Settings(PluginConfigBase):
 
 class Credentials(PluginConfigBase):
     __ui_label__ = "战绩网站设置"
-    __ui_order__ = 1
+    __ui_order__ = 2
 
     client_id: str = Field(default="", description="战绩网站的客户端编号",
                            json_schema_extra={"label": "客户端编号", "hint": "填写在战绩网站创建客户端时获得的编号。"})
@@ -57,6 +58,7 @@ class Credentials(PluginConfigBase):
 
 class Config(PluginConfigBase):
     plugin: Settings = Field(default_factory=Settings)
+    review: ReviewSettings = Field(default_factory=ReviewSettings)
     fflogs: Credentials = Field(default_factory=Credentials)
 
 
@@ -95,6 +97,7 @@ class LogsPlugin(MaiBotPlugin):
         self.seen, self.cooldowns, self.sent = OrderedDict(), OrderedDict(), OrderedDict()
         self.sending = {}
         self.session = self.commands = None
+        self.reviews = Reviews(self)
 
     async def on_load(self):
         settings, api = self.config.plugin, self.config.fflogs
@@ -122,11 +125,57 @@ class LogsPlugin(MaiBotPlugin):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.reviews.clear()
         if commands:
             await commands.close()
         if self.session:
             await self.session.close()
             self.session = None
+
+    def allowed(self, cmd):
+        cfg = self.config.plugin
+        if (not self.commands or not cfg.enabled or not QQ.fullmatch(cmd.sender)
+                or not QQ.fullmatch(cmd.account) or cmd.sender == cmd.account or not cmd.message_id):
+            return False
+        if cmd.group:
+            return cfg.all_groups or cmd.group in cfg.groups
+        return cfg.private or cmd.sender in cfg.private_users
+
+    def spawn(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def track_sent(self, account, message_id):
+        remember(self.sent, (account, str(message_id)), 600)
+
+    @Tool("fflogs_review", platforms="qq",
+          description="仅当有人明确想听你锐评、点评或分析最终幻想十四国服战绩时调用。"
+                      "传发起请求的原消息编号，自动识别其中真实提及的群友，否则查发言者本人。"
+                      "仅当原话明确写出角色和服务器时才同时填这两项。不用于普通查分或追问。"
+                      "调用成功会自动发图及评价，无需另行回复。",
+          parameters={"type": "object", "additionalProperties": False, "required": ["msg_id"],
+                      "properties": {"msg_id": {"type": "string", "description": "发起请求的消息前缀中的 msg_id"},
+                                     "player": {"type": "string", "description": "原文中的角色名，可省略"},
+                                     "server": {"type": "string", "description": "原文中的服务器名，可省略"}}})
+    async def review_tool(self, msg_id="", player="", server="", stream_id="", chat_id="",
+                          platform="", group_id="", **kwargs):
+        cfg = self.config.review
+        if (not cfg.allow_review or not cfg.planner or platform != "qq" or not stream_id
+                or (chat_id and chat_id != stream_id) or not all(isinstance(x, str) for x in (player, server, stream_id))):
+            return {"success": False, "error": "当前会话无法使用战绩锐评。"}
+        req = self.reviews.select(stream_id, msg_id, group_id or "", player.strip(), server.strip())
+        if req is None:
+            return {"success": False, "error": "无法确认本次请求，请使用本人、真实提及的一位群友或明确的角色名和服务器。"}
+        error = self.reviews.start(req)
+        if error:
+            return {"success": False, "error": error}
+        return {"success": True, "content": "已开始锐评，完成后自动回复。", "stop_after_execution": True}
+
+    @HookHandler("maisaka.replyer.before_model_request", name="logs_review_image",
+                 mode=HookMode.BLOCKING, order=HookOrder.LATE)
+    async def review_image(self, **kwargs):
+        return self.reviews.attach(kwargs) or PASS
 
     @HookHandler("chat.receive.before_process", name="logs_inbound",
                  mode=HookMode.BLOCKING, order=HookOrder.EARLY)
@@ -153,27 +202,25 @@ class LogsPlugin(MaiBotPlugin):
             return PASS
         cmd = parse(message)
         if cmd is None:
+            self.reviews.observe(message)
             return PASS
         settings = self.config.plugin
-        if (not self.commands or not QQ.fullmatch(cmd.sender) or not QQ.fullmatch(cmd.account)
-                or cmd.sender == cmd.account or not cmd.message_id):
-            return STOP
-        if cmd.group:
-            if not settings.all_groups and cmd.group not in settings.groups:
-                return STOP
-        elif not settings.private and cmd.sender not in settings.private_users:
+        if not self.allowed(cmd):
             return STOP
         if not remember(self.seen, (cmd.route, cmd.message_id), 120):
             return STOP
         if len(self.tasks) >= 32:
             return STOP
+        if cmd.review:
+            error = self.reviews.start(Request.from_message(cmd, message))
+            if error and remember(self.cooldowns, (cmd.sender, "review_notice"), 5):
+                self.spawn(self.notice(cmd, error))
+            return STOP
         # A successful bind can be followed immediately by /logs.
         action = cmd.args[0] if cmd.args and cmd.args[0] in ("绑定", "解绑", "帮助") else "query"
         if action != "解绑" and not remember(self.cooldowns, (cmd.sender, action), settings.cooldown):
             return STOP
-        task = asyncio.create_task(self._run(cmd, self.commands))
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+        self.spawn(self._run(cmd, self.commands))
         return STOP
 
     async def _run(self, cmd, commands):
@@ -184,6 +231,9 @@ class LogsPlugin(MaiBotPlugin):
         except Exception as exc:
             self.ctx.logger.error("战绩查询失败（%s）", type(exc).__name__)
             result = "战绩查询失败，请稍后重试。"
+        await self.notice(cmd, result)
+
+    async def notice(self, cmd, result):
         try:
             async with asyncio.timeout(30):
                 await self._send(cmd, result)
@@ -219,7 +269,7 @@ class LogsPlugin(MaiBotPlugin):
             sent_id = str((response.get("data") or {}).get("message_id") or "")
             if not sent_id:
                 raise RuntimeError("No message receipt")
-            remember(self.sent, (cmd.account, sent_id), 600)
+            self.track_sent(cmd.account, sent_id)
         finally:
             self.sending.pop(token, None)
 

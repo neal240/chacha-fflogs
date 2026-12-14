@@ -7,7 +7,7 @@ root = Path(__file__).resolve().parent
 manifest = json.loads((root / "_manifest.json").read_text("utf-8"))
 name = manifest["urls"]["repository"].rstrip("/").split("/")[-1]
 output = root.parent / f"{name}-{manifest['version']}.zip"
-files = ["_manifest.json", "plugin.py", "commands.py", "fflogs.py", "render.py",
+files = ["_manifest.json", "plugin.py", "commands.py", "fflogs.py", "render.py", "review.py",
          "raids.json", "README.md", "LICENSE", "fonts/OFL.txt", "fonts/NotoSansSC.ttf"]
 files.extend(f"design/assets/{p.name}" for p in sorted((root / "design/assets").glob("*.png"))
              if p.stem.isdecimal() and p.stem != "62134")

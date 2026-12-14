@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from .fflogs import QueryError
 from .render import render
 
 HELP = """插插你的罗格斯
@@ -14,6 +15,10 @@ HELP = """插插你的罗格斯
 /logs 绑定 示例角色 银泪湖　绑定自己
 /logs　查看已绑定角色
 /logs @群友　查看对方绑定
+/logs 锐评我　点评自己的战绩
+/logs 锐评 @群友　点评群友的战绩
+/logs 锐评 角色名 服务器　点评指定角色
+锐评会进入麦麦当前会话。
 /logs 解绑　删除自己的绑定
 绑定后其他群友也可通过 @ 查询。"""
 FORMAT = "用法：/logs 角色名 服务器，或发送 /logs 帮助"
@@ -33,6 +38,7 @@ class Command:
     args: tuple[str, ...]
     mention: str = ""
     malformed: bool = False
+    review: bool = False
 
     @property
     def route(self):
@@ -66,15 +72,29 @@ def parse(message):
         elif kind != "reply":
             invalid = True
     text = "".join(parts).strip()
-    if not PREFIX.match(text):
+    prefix = PREFIX.match(text)
+    if not prefix:
         return None
-    args = tuple(text.split()[1:])
+    body = text[prefix.end():].strip()
+    review = bool(re.match(r"^锐评(?:一下)?(?:我|\s|$)", body))
+    if review:
+        body = re.sub(r"^锐评(?:一下)?", "", body).strip()
+        if re.fullmatch(r"(?:我)?(?:\s*的?\s*logs)?[！!。？?]?", body, re.I):
+            if at and body.startswith("我"):
+                invalid = True
+            body = ""
+    args = tuple(body.split())
     if at and (len(at) != 1 or args or not group or not QQ.fullmatch(at[0]) or at[0] == account):
         invalid = True
     if group_info is not None and not QQ.fullmatch(group):
         sender = ""  # A damaged group route must never turn into a private reply.
     return Command(account, sender, group, str(message.get("message_id") or ""),
-                   args, at[0] if at else "", invalid)
+                   args, at[0] if at else "", invalid, review)
+
+
+def valid_pair(args):
+    return (len(args) == 2 and NAME.fullmatch(args[0]) and not args[0].isdigit()
+            and SERVER.fullmatch(args[1]) and args[0] not in ("绑定", "解绑", "帮助"))
 
 
 class Bindings:
@@ -112,14 +132,17 @@ class Commands:
             if self.ttl and not data.incomplete:
                 # Expire idle cards too. The timer holds the key, never the PNG.
                 timer = asyncio.get_running_loop().call_later(self.ttl, self.cache.pop, key, None)
-                self.cache[key] = (timer, image)
+                self.cache[key] = (timer, (image, data))
                 while len(self.cache) > 48:
                     oldest = next(iter(self.cache))
                     old_timer, _ = self.cache.pop(oldest)
                     old_timer.cancel()
-            return image
+            return image, data
 
     async def picture(self, player, server):
+        return (await self.card(player, server))[0]
+
+    async def card(self, player, server):
         key = (player.casefold(), server)
         if key in self.cache:
             timer = self.cache[key][0]
@@ -138,6 +161,16 @@ class Commands:
             task.add_done_callback(done)
         return await asyncio.shield(self.pending[key])
 
+    async def resolve(self, cmd):
+        if cmd.args:
+            if valid_pair(cmd.args):
+                return cmd.args
+            raise QueryError(FORMAT)
+        character = await asyncio.to_thread(self.bindings.get, cmd.mention or cmd.sender)
+        if not character:
+            raise QueryError("对方还没有绑定角色。" if cmd.mention else "请先发送 /logs 绑定 角色名 服务器")
+        return character
+
     async def handle(self, cmd):
         if cmd.malformed:
             return FORMAT
@@ -148,24 +181,15 @@ class Commands:
             if args == ("解绑",):
                 removed = await asyncio.to_thread(self.bindings.set, cmd.sender, None)
                 return "已解除绑定。" if removed else "你还没有绑定角色。"
-            if not args:
-                target = cmd.mention or cmd.sender
-                character = await asyncio.to_thread(self.bindings.get, target)
-                if not character:
-                    return "对方还没有绑定角色。" if cmd.mention else "请先发送 /logs 绑定 角色名 服务器"
-                player, server = character
-            else:
-                bind = args[0] == "绑定"
-                pair = args[1:] if bind else args
-                if (len(pair) != 2 or not NAME.fullmatch(pair[0]) or not SERVER.fullmatch(pair[1])
-                        or pair[0].isdigit() or args[0] in ("解绑", "帮助")):
+            if args and args[0] == "绑定":
+                if not valid_pair(args[1:]):
                     return FORMAT
-                player, server = pair
-                if bind:
-                    async with self.slots:
-                        canonical = await self.client.verify(player, server)
-                    await asyncio.to_thread(self.bindings.set, cmd.sender, (canonical, server))
-                    return f"已绑定 {canonical} · {server}。群友可通过 @ 查询，发送 /logs 解绑 可移除。"
+                player, server = args[1:]
+                async with self.slots:
+                    canonical = await self.client.verify(player, server)
+                await asyncio.to_thread(self.bindings.set, cmd.sender, (canonical, server))
+                return f"已绑定 {canonical} · {server}。群友可通过 @ 查询，发送 /logs 解绑 可移除。"
+            player, server = await self.resolve(cmd)
         return await self.picture(player, server)
 
     async def close(self):

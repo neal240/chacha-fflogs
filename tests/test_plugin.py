@@ -166,7 +166,7 @@ class Cases(unittest.IsolatedAsyncioTestCase):
         return self.adapter.sent[-1]["message"][0]["data"]
 
     async def test_all_commands_and_isolation(self):
-        self.assertEqual(meta.capabilities_required, ["api.call"])
+        self.assertIn("api.call", meta.capabilities_required)
         self.assertIn("插插你的罗格斯", (await self.invoke("/logs 帮助"))["text"])
         self.assertIn("已绑定", (await self.invoke("/logs 绑定 示例角色 银泪湖"))["text"])
         db = core.Bindings(Path(self.tmp.name))
@@ -248,7 +248,7 @@ class Cases(unittest.IsolatedAsyncioTestCase):
                 new = result.normalized_config
                 self.assertEqual(new["fflogs"]["client_secret"], "dummy")
                 opts = new["plugin"]
-                self.assertEqual(opts["config_version"], "1.1.1")
+                self.assertEqual(opts["config_version"], "1.2.0")
                 self.assertEqual(opts["cooldown"], 17)
                 self.assertEqual((opts["all_groups"], opts["groups"]), (not groups, groups))
                 self.assertEqual((opts["private"], opts["private_users"]), (private, []))
@@ -423,6 +423,217 @@ class Cases(unittest.IsolatedAsyncioTestCase):
         self.client.client_id = ""
         with self.assertRaisesRegex(logs.QueryError, "尚未配置"):
             await self.client._token()
+
+
+    def review_host(self, visual=True):
+        """Exercise real SDK capability signatures and Host document/Hook payloads offline."""
+        from maibot_sdk.capabilities.chat import ChatCapability
+        from maibot_sdk.capabilities.maisaka import MaisakaCapability
+        from maibot_sdk.capabilities.send import SendCapability
+        from src.chat.replyer.document_generator import DocumentReplyGenerator
+        from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
+        from src.plugin_runtime.hook_payloads import serialize_prompt_items
+
+        self.calls, self.requests = [], []
+        self.response = {"success": True, "text": "示例角色的武士打得挺漂亮。"}
+
+        async def invoke_hook(name, **kwargs):
+            self.assertEqual(name, "maisaka.replyer.before_model_request")
+            result = await self.p.review_image(**kwargs)
+            return HookDispatchResult(hook_name=name, kwargs=result.get("modified_kwargs", kwargs))
+
+        async def call(name, **args):
+            self.calls.append((name, args))
+            if name == "chat.open_session":
+                return {"success": True, "stream_id": "room"}
+            if name == "maisaka.context.append":
+                from src.plugin_runtime.capabilities.core import RuntimeCoreCapabilityMixin
+                from src.chat.heart_flow.heartflow_manager import heartflow_manager
+                stream = NS(group_id=self.calls[0][1]["group_id"], group_name="测试群",
+                            platform="qq", account_id=BOT, scope="")
+                runtime = NS(chat_stream=stream, _chat_history=[])
+                with patch.object(heartflow_manager, "get_or_create_heartflow_chat",
+                                  new=AsyncMock(return_value=runtime)):
+                    return await RuntimeCoreCapabilityMixin._cap_maisaka_context_append(
+                        None, pid, name, args)
+            if name == "maisaka.reply.generate":
+                doc = DocumentReplyGenerator.__new__(DocumentReplyGenerator)
+                doc.request_type = "plugin.replyer"
+                doc._get_runtime_manager = lambda: NS(invoke_hook=invoke_hook)
+                doc._load_prompt = lambda key, **data: data.get("chat_anlyze", "保持简短。")
+                doc._build_personality_prompt = lambda: "麦麦"
+                doc._select_reply_style = lambda: "短句"
+                reply_args = {"chat_anlyze": args["reference"], "reply_style": "长回复",
+                              "_plugin_reply_prompt": args["format_instruction"]}
+                items = doc._build_request_messages([], None, "", reply_tool_args=reply_args,
+                                                    reply_requirements=args["format_instruction"])
+                actual = await doc._invoke_before_model_request_hook(
+                    request_messages=items, session_id=args["stream_id"], active_task_name="replyer",
+                    active_model_name=None, model_info=NS(visual=visual, name="test"),
+                    attempt=1, retry_count=0, reply_message=None, reply_reason="",
+                    selected_expression_ids=[], reply_tool_args=reply_args, prompt_profile="document")
+                self.requests.append(serialize_prompt_items(actual))
+                return self.response
+            if name in ("send.image", "send.text"):
+                return {"sent": True, "message_id": str(9000 + len(self.calls))}
+            raise AssertionError(name)
+
+        ctx = self.p.ctx
+        ctx.call_capability = call
+        ctx.chat = ChatCapability(ctx)
+        ctx.maisaka = MaisakaCapability(ctx)
+        ctx.send = SendCapability(ctx)
+
+    async def dispatch_review(self, text, at=None, group=GROUP, tail=""):
+        msg = await self.message(text, A, group, at)
+        msg["session_id"] = "room"
+        if tail:
+            msg["raw_message"].append({"type": "text", "data": tail})
+        self.assertEqual(await self.p.inbound(msg), plugin.STOP)
+        await asyncio.gather(*self.p.tasks)
+        return msg
+
+    async def test_review_mention_and_native_history(self):
+        self.review_host()
+        self.p.commands.bindings.set(B, ("示例角色", "银泪湖"))
+        await self.invoke("/logs ", A, at=B)
+        self.assertFalse(self.calls)
+        msg = await self.dispatch_review("/logs 锐评一下", B, tail="的logs")
+        self.assertEqual([n for n, _ in self.calls], [
+            "chat.open_session", "maisaka.context.append", "send.image", "maisaka.reply.generate", "send.text"])
+        self.assertEqual(self.calls[1][1]["message_id"], str(msg["message_id"]))
+        self.assertTrue(self.calls[1][1]["replyable"])
+        for index in [2, 4]:
+            args = self.calls[index][1]
+            self.assertTrue(args["sync_to_maisaka_history"])
+            self.assertEqual(args["maisaka_source_kind"], "guided_reply")
+            self.assertEqual(args["stream_id"], "room")
+        self.assertEqual(self.calls[4][1]["text"], self.response["text"])
+        self.assertEqual(len(self.http.queries), 3)
+        self.assertEqual(self.requests[0][1]["parts"][-1]["image_base64"], self.calls[2][1]["image_base64"])
+        self.assertIn("150～300", self.requests[0][0]["parts"][-1]["text"])
+        self.assertIn("武士", self.calls[3][1]["reference"])
+        self.assertIn("32186", self.calls[3][1]["reference"])
+        self.assertFalse(self.p.reviews.images)
+        self.assertFalse(self.p.reviews.active)
+        await self.dispatch_review("/logs 锐评", B)
+        self.assertEqual(len(self.calls), 5)
+        self.assertIn("稍后", self.adapter.sent[-1]["message"][0]["data"]["text"])
+
+    async def test_private_text_only_review_custom_style(self):
+        self.review_host(visual=False)
+        self.p.commands.bindings.set(A, ("示例角色", "银泪湖"))
+        cfg = self.p.config.review
+        cfg.send_card, cfg.prompt, cfg.min_chars = False, "多聊职业变化", 180
+        await self.dispatch_review("/logs 锐评我", group=None)
+        self.assertEqual([n for n, _ in self.calls], [
+            "chat.open_session", "maisaka.context.append", "maisaka.reply.generate", "send.text"])
+        self.assertEqual(self.calls[0][1]["user_id"], A)
+        self.assertIn("多聊职业变化", self.calls[2][1]["format_instruction"])
+        self.assertIn("180～300", self.calls[2][1]["format_instruction"])
+        self.assertFalse(any(p["type"] == "image" for it in self.requests[0] for p in it["parts"]))
+
+    async def test_planner_tool_route_target_and_replay(self):
+        self.review_host()
+        tool = next(c for c in self.p.get_components() if c["name"] == "fflogs_review")
+        self.assertEqual(tool["type"], "TOOL")
+        self.p.commands.bindings.set(B, ("示例角色", "银泪湖"))
+        msg = await self.message("麦麦，你觉得这人的 logs 怎么样", A, GROUP, B)
+        msg["session_id"] = "room"
+        self.assertEqual(await self.p.inbound(msg), plugin.PASS)
+        args = dict(stream_id="room", msg_id=msg["message_id"], group_id=GROUP, platform="qq")
+        for change in ({"group_id": "777777"}, {"stream_id": "elsewhere"}, {"msg_id": "wrong"},
+                       {"player": "别人", "server": "银泪湖"}):
+            self.assertFalse((await self.p.review_tool(**{**args, **change}))["success"])
+        self.p.config.review.planner = False
+        self.assertFalse((await self.p.review_tool(**args))["success"])
+        self.p.config.review.planner = True
+        result = await self.p.review_tool(**args)
+        self.assertTrue(result["stop_after_execution"])
+        self.assertFalse((await self.p.review_tool(**args))["success"])
+        await asyncio.gather(*self.p.tasks)
+        self.assertEqual([n for n, _ in self.calls], ["send.image", "maisaka.reply.generate", "send.text"])
+        self.assertIn("示例角色", self.calls[1][1]["reference"])
+        self.assertEqual(self.calls[-1][1]["stream_id"], "room")
+
+    async def test_planner_natural_named_character_and_private_sender(self):
+        from src.plugin_runtime.component_query import ComponentQueryService
+        self.review_host()
+        self.p.config.review.cooldown = 0
+        self.p.commands.bindings.set(A, ("示例角色", "银泪湖"))
+        for text, extra in (("帮我锐评下自己的 logs", {}),
+                            ("评价一下第二角色 银泪湖的战绩", {"player": "第二角色", "server": "银泪湖"})):
+            msg = await self.message(text, A, None)
+            msg["session_id"] = "room"
+            self.assertEqual(await self.p.inbound(msg), plugin.PASS)
+            invocation = NS(arguments={"msg_id": msg["message_id"], **extra})
+            context = NS(stream_id="room", session_id="room", platform="qq", user_id=A, group_id="", metadata={})
+            payload = ComponentQueryService._build_tool_invocation_payload(invocation, context)
+            result = await self.p.review_tool(**payload)
+            self.assertTrue(result["stop_after_execution"])
+            await asyncio.gather(*self.p.tasks)
+            self.assertIn(extra.get("player", "示例角色"), self.calls[-2][1]["reference"])
+        self.assertNotIn("maisaka.context.append", [n for n, _ in self.calls])
+
+    async def test_review_no_records_or_binding(self):
+        self.review_host()
+        await self.dispatch_review("/logs 锐评我")
+        self.assertIn("绑定", self.adapter.sent[-1]["message"][0]["data"]["text"])
+        with patch.object(self.client, "fetch", return_value=logs.Card("示例角色", "银泪湖", "重量级", (), ())):
+            await self.dispatch_review("/logs 锐评 示例角色 银泪湖")
+        self.assertIn("公开战绩", self.adapter.sent[-1]["message"][0]["data"]["text"])
+        self.assertFalse(self.calls)
+
+    async def test_review_reload_and_allowed_sessions(self):
+        self.review_host()
+        cfg = self.p.config.model_dump()
+        cfg.pop("review")
+        cfg["plugin"].update(config_version="1.1.1", all_groups=False, groups=[GROUP], private=False)
+        self.p.set_plugin_config(cfg)
+        self.assertTrue(self.p.config.review.allow_review)
+        self.assertTrue(self.p.config.review.planner)
+        self.assertEqual(self.p.config.review.cooldown, 60)
+        await self.dispatch_review("/logs 锐评 示例角色 银泪湖", group=None)
+        self.assertFalse(self.http.queries)
+        natural = await self.message("锐评我的logs")
+        natural["session_id"] = "room"
+        await self.p.inbound(natural)
+        self.assertTrue(self.p.reviews.sources)
+        await self.p.on_unload()
+        self.assertFalse(self.p.reviews.sources)
+
+    async def test_review_access_and_syntax(self):
+        self.review_host()
+        await self.dispatch_review("/logs 锐评 @444444")
+        await self.dispatch_review("/logs 锐评", B, group=None)
+        self.p.config.review.allow_review = False
+        await self.dispatch_review("/logs 锐评 示例角色 银泪湖")
+        self.p.config.review.allow_review = True
+        self.p.config.plugin.all_groups = False
+        await self.dispatch_review("/logs 锐评 示例角色 银泪湖")
+        natural = await self.message("锐评我的logs")
+        natural["session_id"] = "room"
+        await self.p.inbound(natural)
+        self.assertFalse(self.p.reviews.sources)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.http.queries)
+        self.p.config.plugin.groups = [GROUP]
+        self.response = {"success": False}
+        await self.dispatch_review("/logs 锐评 示例角色 银泪湖")
+        self.assertEqual([n for n, _ in self.calls][-1], "maisaka.reply.generate")
+        self.assertFalse(self.p.reviews.images)
+        self.assertFalse(self.p.reviews.active)
+        self.assertIn("没完成", self.adapter.sent[-1]["message"][0]["data"]["text"])
+
+    async def test_only_matching_document_gets_the_image(self):
+        self.p.reviews.images["room", "a"] = "image"
+        args = {"chat_anlyze": "a", "_replyer_prompt_profile": "document"}
+        kwargs = {"session_id": "room", "selected_model_visual": True, "request_type": "plugin.replyer",
+                  "items": [{"item_type": "UserMessageItem", "parts": []}], "reply_tool_args": args}
+        for change in ({"session_id": "other"}, {"request_type": "replyer"},
+                       {"reply_tool_args": {**args, "chat_anlyze": "b"}}):
+            self.assertEqual(await self.p.review_image(**{**kwargs, **change}), plugin.PASS)
+        self.assertFalse(kwargs["items"][0]["parts"])
 
     def test_incomplete_and_zero(self):
         duty = self.client.ultimate[-1]
