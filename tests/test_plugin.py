@@ -186,6 +186,93 @@ class Cases(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(db.get(A))
         self.assertIn("对方", (await self.invoke("/logs ", B, at=A))["text"])
 
+    async def assert_blocked(self, *args, **kwargs):
+        before = len(self.adapter.sent)
+        msg = await self.message(*args, **kwargs)
+        self.assertEqual(await self.p.inbound(msg), plugin.STOP)
+        self.assertFalse(self.p.tasks)
+        self.assertEqual(len(self.adapter.sent), before)
+
+    async def test_group_and_private_lists_are_independent(self):
+        settings = self.p.config.plugin
+        settings.groups = [GROUP]
+        settings.private_users = [A]
+        await self.invoke("/logs 帮助", B, "555555")
+        await self.invoke("/logs 帮助", B, None)
+        settings.all_groups = False
+        await self.assert_blocked("/logs 帮助", A, "555555")
+        await self.invoke("/logs 帮助", B, GROUP)
+        await self.invoke("/logs 帮助", B, None)
+        settings.private = False
+        await self.assert_blocked("/logs 绑定 示例角色 银泪湖", B, None)
+        await self.invoke("/logs 绑定 示例角色 银泪湖", A, None)
+        await self.invoke("/logs ", B, GROUP, at=A)
+        await self.assert_blocked("/logs 解绑", A, "555555")
+        self.assertEqual(core.Bindings(Path(self.tmp.name)).get(A), ("示例角色", "银泪湖"))
+        settings.all_groups = True
+        await self.invoke("/logs 帮助", A, "555555")
+        await self.assert_blocked("/logs 帮助", B, None)
+        settings.private = True
+        await self.invoke("/logs 帮助", B, None)
+        self.assertEqual((settings.groups, settings.private_users), ([GROUP], [A]))
+
+    async def test_closed_empty_lists_after_config_reload(self):
+        cfg = self.p.config.model_dump()
+        cfg["plugin"].update(all_groups=False, private=False)
+        self.p.set_plugin_config(cfg)
+        await self.p.on_config_update("self", cfg, "1.1.0")
+        for group in (GROUP, None):
+            for text in ("/logs", "/logs 帮助", "/logs 绑定 示例角色 银泪湖", "/logs 解绑"):
+                await self.assert_blocked(text, A, group)
+        self.assertFalse(self.p.cooldowns)
+        self.assertEqual(await self.p.inbound(await self.message("正常聊天")), plugin.PASS)
+        cfg["plugin"]["private_users"] = [B]
+        self.p.set_plugin_config(cfg)
+        await self.p.on_config_update("self", cfg, "1.1.0")
+        msg = await self.message("/logs 帮助", B, None)
+        msg["message_info"].setdefault("additional_config", {})["identity_original_user_id"] = A
+        self.assertEqual(await self.p.inbound(msg), plugin.STOP)
+        self.assertFalse(self.p.tasks)
+        await self.invoke("/logs 帮助", B, None)
+
+    def test_old_config_preserves_scope(self):
+        from src.plugin_runtime.runner.runner_main import PluginRunner
+        runner = PluginRunner.__new__(PluginRunner)
+        for groups in ([], [GROUP]):
+            for private in (False, True):
+                old = {"plugin": {"config_version": "1.0.0", "groups": groups, "private": private,
+                                  "cooldown": 17}, "fflogs": {"client_id": "example", "client_secret": "dummy"}}
+                result = runner._normalize_plugin_config(
+                    self.p, old, default_config=self.p.build_default_config(), suppress_errors=False)
+                self.assertTrue(result.should_persist)
+                new = result.normalized_config
+                self.assertEqual(new["fflogs"]["client_secret"], "dummy")
+                opts = new["plugin"]
+                self.assertEqual(opts["config_version"], "1.1.0")
+                self.assertEqual(opts["cooldown"], 17)
+                self.assertEqual((opts["all_groups"], opts["groups"]), (not groups, groups))
+                self.assertEqual((opts["private"], opts["private_users"]), (private, []))
+                opts["all_groups"] = True
+                self.assertEqual(self.p.normalize_plugin_config(new), (new, False))
+
+    def test_settings_page(self):
+        sections = self.p.build_config_schema()["sections"]
+        for section in sections.values():
+            self.assertRegex(section["title"], "[一-龥]")
+            for field in section["fields"].values():
+                self.assertRegex(field["label"], "[一-龥]")
+                for key in ("label", "hint", "description"):
+                    self.assertNotRegex((field[key] or "").replace("QQ", ""), "[a-zA-Z_]")
+        fields = sections["plugin"]["fields"]
+        for key, label in (("all_groups", "开放所有群聊"), ("private", "开放所有私聊")):
+            self.assertEqual(fields[key]["label"], label)
+            self.assertEqual(fields[key]["ui_type"], "switch")
+            self.assertTrue(fields[key]["default"])
+        for key in ("groups", "private_users"):
+            self.assertEqual(fields[key]["default"], [])
+            self.assertEqual(fields[key]["item_type"], "string")
+        self.assertEqual(sections["fflogs"]["fields"]["client_secret"]["ui_type"], "password")
+
     async def test_direct_echo_and_duplicate(self):
         echo = await self.message("", BOT)
         echo["raw_message"] = [{"type": "image", "data": ""}]

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "com.neal240.fflogs",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "name": "插插你的罗格斯",
   "description": "在 QQ 群或私聊用 /logs 查询 FF14 国服当期零式与历代绝本的 FF Logs 最高分，支持角色绑定和 @群友，通过 SnowLuma 发送战绩卡。",
   "author": {"name": "Neal240", "url": "https://github.com/neal240"},

@@ -18,19 +18,41 @@ STOP = {"action": "abort", "custom_result": {"reason": "FF Logs 插件已接管"
 
 
 class Settings(PluginConfigBase):
-    enabled: bool = Field(default=True, description="启用 /logs 指令")
-    config_version: str = Field(default="1.0.0", description="配置版本")
-    cooldown: int = Field(default=5, ge=0, le=120, description="同一 QQ 查询冷却秒数")
-    cache_seconds: int = Field(default=300, ge=0, le=1800, description="战绩卡缓存秒数，0 关闭")
-    groups: list[str] = Field(default_factory=list, description="允许的群号，留空为所有已接入的群")
-    private: bool = Field(default=True, description="允许 QQ 私聊查询")
+    __ui_label__ = "查询范围与频率"
+
+    enabled: bool = Field(default=True, description="启用战绩查询", json_schema_extra={"label": "启用插件"})
+    config_version: str = Field(default="1.1.0", description="配置版本", json_schema_extra={"label": "配置版本"})
+    all_groups: bool = Field(
+        default=True, description="开启后允许所有已接入的群使用指令",
+        json_schema_extra={"label": "开放所有群聊", "hint": "关闭后只允许下方列出的群使用。留空则所有群都不能用。"})
+    groups: list[str] = Field(
+        default_factory=list, description="限制群聊时允许的群号",
+        json_schema_extra={"label": "允许使用的群号", "hint": "每项填一个群号。开放所有群聊时忽略此列表。"})
+    private: bool = Field(
+        default=True, description="开启后允许所有已接入的私聊使用指令",
+        json_schema_extra={"label": "开放所有私聊", "hint": "关闭后只允许下方列出的人私聊使用。留空则所有人都不能私聊使用。"})
+    private_users: list[str] = Field(
+        default_factory=list, description="限制私聊时允许的 QQ 号",
+        json_schema_extra={"label": "允许私聊的 QQ 号", "hint": "每项填一个 QQ 号。只限制私聊，不影响群聊。"})
+    cooldown: int = Field(
+        default=5, ge=0, le=120, description="同一 QQ 查询冷却秒数",
+        json_schema_extra={"label": "重复查询间隔（秒）", "hint": "同一个人再次查询要等多久。填 0 不限，最多 120 秒。"})
+    cache_seconds: int = Field(
+        default=300, ge=0, le=1800, description="战绩卡缓存秒数，0 关闭",
+        json_schema_extra={"label": "战绩卡保留时间（秒）", "hint": "这段时间内查同一角色会返回上次的图。填 0 每次重查，最多 1800 秒。"})
 
 
 class Credentials(PluginConfigBase):
-    client_id: str = Field(default="", description="FF Logs API Client ID")
-    client_secret: str = Field(default="", repr=False, description="FF Logs API Client Secret",
-                               json_schema_extra={"x-widget": "password"})
-    savage_partition: int = Field(default=0, ge=0, description="国服零式分区编号，0 使用最新分区")
+    __ui_label__ = "战绩网站设置"
+    __ui_order__ = 1
+
+    client_id: str = Field(default="", description="战绩网站的客户端编号",
+                           json_schema_extra={"label": "客户端编号", "hint": "填写在战绩网站创建客户端时获得的编号。"})
+    client_secret: str = Field(default="", repr=False, description="战绩网站的客户端密钥",
+                               json_schema_extra={"label": "客户端密钥", "x-widget": "password",
+                                                  "hint": "填写与编号配套的密钥，请勿分享给他人。"})
+    savage_partition: int = Field(default=0, ge=0, description="国服零式分区编号，0 使用最新分区",
+                                  json_schema_extra={"label": "零式排名分区", "hint": "默认填 0 使用最新分区。仅在需要指定排名分区时修改。"})
 
 
 class Config(PluginConfigBase):
@@ -51,6 +73,15 @@ def remember(table, key, ttl, limit=1024):
 
 class LogsPlugin(MaiBotPlugin):
     config_model = Config
+
+    def normalize_plugin_config(self, config_data):
+        # Before 1.1.0 a nonempty group list implicitly restricted access.
+        settings = (config_data or {}).get("plugin") or {}
+        if "all_groups" not in settings and settings.get("groups"):
+            config_data = {**config_data, "plugin": {**settings, "all_groups": False}}
+            normalized, _ = super().normalize_plugin_config(config_data)
+            return normalized, True
+        return super().normalize_plugin_config(config_data)
 
     def __init__(self):
         super().__init__()
@@ -122,9 +153,9 @@ class LogsPlugin(MaiBotPlugin):
                 or cmd.sender == cmd.account or not cmd.message_id):
             return STOP
         if cmd.group:
-            if settings.groups and cmd.group not in settings.groups:
+            if not settings.all_groups and cmd.group not in settings.groups:
                 return STOP
-        elif not settings.private:
+        elif not settings.private and cmd.sender not in settings.private_users:
             return STOP
         if not remember(self.seen, (cmd.route, cmd.message_id), 120):
             return STOP
