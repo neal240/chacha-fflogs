@@ -1,8 +1,9 @@
 {
   "manifest_version": 2,
   "id": "com.neal240.fflogs",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "name": "插插你的罗格斯",
+  "display": {"icon": {"type": "local", "value": "icon.png", "fallback": "ChartColumn"}},
   "description": "在 QQ 群或私聊查询 FF14 国服零式与历代绝本的 FF Logs 最高分，支持角色绑定、战绩卡和麦麦锐评。",
   "author": {"name": "Neal240", "url": "https://github.com/neal240"},
   "license": "MIT",

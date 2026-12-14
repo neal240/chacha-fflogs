@@ -2,6 +2,7 @@ import asyncio
 import base64
 import importlib
 import io
+import json
 import logging
 import os
 import re
@@ -38,6 +39,18 @@ SAMPLES = {
     1075: (74, "DarkKnight", 5283, 22), 1074: (96, "Bard", 4087, 13),
     9000: (99, "Samurai", 4579, 26)
 }
+
+
+class MarketIcon(unittest.TestCase):
+    def test_local_icon(self):
+        icon = json.loads((ROOT / "_manifest.json").read_text("utf-8"))["display"]["icon"]
+        self.assertEqual(icon["type"], "local")
+        path = ROOT / icon["value"]
+        self.assertLessEqual(path.stat().st_size, 512 * 1024)
+        with Image.open(path) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.width, image.height)
+            image.verify()
 
 
 class Response:

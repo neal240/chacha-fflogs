@@ -1,3 +1,5 @@
+<img src="icon.png" align="right" width="96" height="96" alt="抱着 99 分战绩牌的猫耳麦麦">
+
 # 插插你的罗格斯
 
 在 QQ 群或私聊发一句 `/logs 角色名 服务器`，麦麦就会通过 SnowLuma 回一张 **FF14 国服战绩卡**。当期零式和历代绝本放在同一张图里，每场战斗只列最高分的职业、Best %、对应的 rDPS 和击杀次数。
