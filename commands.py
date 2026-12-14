@@ -2,7 +2,6 @@
 import asyncio
 import re
 import sqlite3
-import time
 from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass
@@ -19,6 +18,7 @@ HELP = """插插你的罗格斯
 绑定后其他群友也可通过 @ 查询。"""
 FORMAT = "用法：/logs 角色名 服务器，或发送 /logs 帮助"
 QQ = re.compile(r"[1-9][0-9]{4,15}")
+MAX_CACHE_SECONDS = 300
 PREFIX = re.compile(r"^/logs(?=\s|$)", re.I)
 NAME = re.compile(r"[\w\u3400-\u9fff·'’\-]{1,24}")
 SERVER = re.compile(r"[\u3400-\u9fff]{2,12}")
@@ -97,8 +97,9 @@ class Bindings:
 
 
 class Commands:
-    def __init__(self, client, bindings, ttl=300):
-        self.client, self.bindings, self.ttl = client, bindings, ttl
+    def __init__(self, client, bindings, ttl=MAX_CACHE_SECONDS):
+        self.client, self.bindings = client, bindings
+        self.ttl = max(0, min(ttl, MAX_CACHE_SECONDS))
         self.cache = OrderedDict()
         self.pending = {}
         self.slots = asyncio.Semaphore(3)
@@ -109,17 +110,24 @@ class Commands:
             data = await self.client.fetch(player, server)
             image = await asyncio.to_thread(render, data)
             if self.ttl and not data.incomplete:
-                self.cache[key] = (time.monotonic() + self.ttl, image)
-                self.cache.move_to_end(key)
+                # Expire idle cards too. The timer holds the key, never the PNG.
+                timer = asyncio.get_running_loop().call_later(self.ttl, self.cache.pop, key, None)
+                self.cache[key] = (timer, image)
                 while len(self.cache) > 48:
-                    self.cache.popitem(last=False)
+                    oldest = next(iter(self.cache))
+                    old_timer, _ = self.cache.pop(oldest)
+                    old_timer.cancel()
             return image
 
     async def picture(self, player, server):
         key = (player.casefold(), server)
-        cached = self.cache.get(key)
-        if cached and cached[0] > time.monotonic():
-            return cached[1]
+        if key in self.cache:
+            timer = self.cache[key][0]
+            if timer.when() > asyncio.get_running_loop().time():
+                return self.cache[key][1]
+            # The timer may still be queued when a new request arrives.
+            timer.cancel()
+            del self.cache[key]
         if key not in self.pending:
             task = asyncio.create_task(self._picture(key, player, server))
             self.pending[key] = task
@@ -165,4 +173,6 @@ class Commands:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for timer, _ in self.cache.values():
+            timer.cancel()
         self.cache.clear()

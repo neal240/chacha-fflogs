@@ -9,7 +9,7 @@ import aiohttp
 from maibot_sdk import Field, HookHandler, MaiBotPlugin, PluginConfigBase
 from maibot_sdk.types import HookMode, HookOrder
 
-from .commands import Bindings, Commands, QQ, parse
+from .commands import Bindings, Commands, MAX_CACHE_SECONDS, QQ, parse
 from .fflogs import Client, QueryError, load_raids
 
 API = "maibot-team.snowluma-adapter.adapter.snowluma."
@@ -21,7 +21,7 @@ class Settings(PluginConfigBase):
     __ui_label__ = "查询范围与频率"
 
     enabled: bool = Field(default=True, description="启用战绩查询", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.1.0", description="配置版本", json_schema_extra={"label": "配置版本"})
+    config_version: str = Field(default="1.1.1", description="配置版本", json_schema_extra={"label": "配置版本"})
     all_groups: bool = Field(
         default=True, description="开启后允许所有已接入的群使用指令",
         json_schema_extra={"label": "开放所有群聊", "hint": "关闭后只允许下方列出的群使用。留空则所有群都不能用。"})
@@ -38,8 +38,8 @@ class Settings(PluginConfigBase):
         default=5, ge=0, le=120, description="同一 QQ 查询冷却秒数",
         json_schema_extra={"label": "重复查询间隔（秒）", "hint": "同一个人再次查询要等多久。填 0 不限，最多 120 秒。"})
     cache_seconds: int = Field(
-        default=300, ge=0, le=1800, description="战绩卡缓存秒数，0 关闭",
-        json_schema_extra={"label": "战绩卡保留时间（秒）", "hint": "这段时间内查同一角色会返回上次的图。填 0 每次重查，最多 1800 秒。"})
+        default=MAX_CACHE_SECONDS, ge=0, le=MAX_CACHE_SECONDS, description="战绩卡最多缓存 5 分钟",
+        json_schema_extra={"label": "战绩卡保留时间（秒）", "hint": "最多 300 秒（5 分钟），到期自动清除，重复查询不延长。填 0 关闭缓存。"})
 
 
 class Credentials(PluginConfigBase):
@@ -77,8 +77,14 @@ class LogsPlugin(MaiBotPlugin):
     def normalize_plugin_config(self, config_data):
         # Before 1.1.0 a nonempty group list implicitly restricted access.
         settings = (config_data or {}).get("plugin") or {}
+        updates = {}
         if "all_groups" not in settings and settings.get("groups"):
-            config_data = {**config_data, "plugin": {**settings, "all_groups": False}}
+            updates["all_groups"] = False
+        ttl = settings.get("cache_seconds")
+        if isinstance(ttl, int) and ttl > MAX_CACHE_SECONDS:
+            updates["cache_seconds"] = MAX_CACHE_SECONDS
+        if updates:
+            config_data = {**config_data, "plugin": {**settings, **updates}}
             normalized, _ = super().normalize_plugin_config(config_data)
             return normalized, True
         return super().normalize_plugin_config(config_data)

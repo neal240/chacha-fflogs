@@ -248,7 +248,7 @@ class Cases(unittest.IsolatedAsyncioTestCase):
                 new = result.normalized_config
                 self.assertEqual(new["fflogs"]["client_secret"], "dummy")
                 opts = new["plugin"]
-                self.assertEqual(opts["config_version"], "1.1.0")
+                self.assertEqual(opts["config_version"], "1.1.1")
                 self.assertEqual(opts["cooldown"], 17)
                 self.assertEqual((opts["all_groups"], opts["groups"]), (not groups, groups))
                 self.assertEqual((opts["private"], opts["private_users"]), (private, []))
@@ -363,6 +363,52 @@ class Cases(unittest.IsolatedAsyncioTestCase):
         self.assertIs(a, await query())
         self.assertEqual(len(self.http.queries), 3)
         self.assertEqual(self.http.auth_count, 1)
+
+    def test_five_minute_limit_and_upgrade(self):
+        fields = self.p.build_config_schema()["sections"]["plugin"]["fields"]
+        self.assertEqual(fields["cache_seconds"]["max"], 300)
+        self.assertEqual(fields["cache_seconds"]["default"], 300)
+        for old, expected in ((0, 0), (30, 30), (300, 300), (1800, 300)):
+            raw = {"plugin": {"config_version": "1.1.0", "cache_seconds": old,
+                              "all_groups": False, "private": False, "private_users": [A]}}
+            new, _ = self.p.normalize_plugin_config(raw)
+            self.assertEqual(new["plugin"]["cache_seconds"], expected)
+            self.assertFalse(new["plugin"]["all_groups"])
+            self.assertEqual(new["plugin"]["private_users"], [A])
+            self.assertEqual(core.Commands(None, None, old).ttl, expected)
+
+    async def test_idle_expiry_without_another_query(self):
+        commands = self.p.commands
+        commands.ttl = 0.05
+        with patch.object(self.client, "fetch", return_value=NS(incomplete=False)) as fetch, \
+                patch.object(core, "render", return_value=b"png"):
+            await commands.picture("A", "银泪湖")
+            timer, _ = next(iter(commands.cache.values()))
+            await commands.picture("A", "银泪湖")
+            self.assertIs(timer, next(iter(commands.cache.values()))[0])
+            self.assertEqual(fetch.await_count, 1)
+            await asyncio.sleep(0.12)
+            self.assertFalse(commands.cache)
+            commands.ttl = 0
+            await commands.picture("A", "银泪湖")
+            self.assertEqual(fetch.await_count, 2)
+            self.assertFalse(commands.cache)
+
+    async def test_eviction_and_unload_cancel_timers(self):
+        commands = self.p.commands
+        with patch.object(self.client, "fetch", return_value=NS(incomplete=False)), \
+                patch.object(core, "render", return_value=b"png"):
+            await commands.picture("A", "银泪湖")
+            timer, _ = next(iter(commands.cache.values()))
+            self.assertLessEqual(timer.when() - asyncio.get_running_loop().time(), 300)
+            for i in range(48):
+                await commands.picture(str(i), "银泪湖")
+            self.assertEqual(len(commands.cache), 48)
+            self.assertTrue(timer.cancelled())
+            remaining = [handle for handle, _ in commands.cache.values()]
+            await commands.close()
+            self.assertFalse(commands.cache)
+            self.assertTrue(all(handle.cancelled() for handle in remaining))
 
     async def test_hidden_missing_unauthorized_rate_limit(self):
         self.http.status = 401

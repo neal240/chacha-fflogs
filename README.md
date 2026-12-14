@@ -77,7 +77,7 @@
 | `plugin.private` | `true` | 开放所有私聊。关闭后仅允许私聊白名单 |
 | `plugin.private_users` | `[]` | 私聊白名单，填写 QQ 号，例如 `["987654321"]` |
 | `plugin.cooldown` | `5` | 同一 QQ 同类指令的冷却秒数，范围 0–120。解绑不受限 |
-| `plugin.cache_seconds` | `300` | 完整战绩卡的内存缓存秒数，范围 0–1800。设为 0 关闭缓存 |
+| `plugin.cache_seconds` | `300` | 战绩卡保留时间，范围 0–300 秒。填 0 关闭缓存，旧配置超过 300 秒会自动调至 300 秒 |
 | `fflogs.savage_partition` | `0` | 零式排名分区。0 由 FF Logs 选择最新分区，正整数指定分区编号 |
 
 升级前请备份 `config.toml`、自定义素材和实例的 `data/plugins/com.neal240.fflogs/` 目录。覆盖安装后检查凭据和群设置，确认插件 ID 仍为 `com.neal240.fflogs`。
@@ -91,7 +91,7 @@
 
 ## 数据与聊天上下文
 
-绑定只在实例的 `data/plugins/com.neal240.fflogs/bindings.sqlite3` 保存 QQ 号、角色名和服务器。向 FF Logs 查角色时不会发送 QQ 号或群号。战绩卡仅在内存中缓存，同一角色的并发查询会合并。
+绑定只在实例的 `data/plugins/com.neal240.fflogs/bindings.sqlite3` 保存 QQ 号、角色名和服务器。向 FF Logs 查角色时不会发送 QQ 号或群号。战绩卡只存于内存，最多保留 48 张，超出时先移除最早生成的图片。每张卡从生成起最多保留 5 分钟，到期自动清除，即使无人查询也会生效。重复查询不延长保留时间，同一角色的并发查询会合并。
 
 插件在 `chat.receive.before_process` 阶段拦截识别到的指令，通过 SnowLuma 直接发送图片和文字提示。正常运行时，原指令与原回复不会进入麦麦的对话上下文。插件只申请 `api.call` 权限，不调用模型或写入麦麦记忆。
 
