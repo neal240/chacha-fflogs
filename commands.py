@@ -125,11 +125,17 @@ class Commands:
         self.slots = asyncio.Semaphore(3)
         self.user_locks = [asyncio.Lock() for _ in range(64)]
 
-    async def _picture(self, key, player, server):
+    def configure(self, client, ttl):
+        ttl = max(0, min(ttl, MAX_CACHE_SECONDS))
+        if client is not self.client or self.ttl != ttl:
+            self.clear_cache()
+            self.client, self.ttl = client, ttl
+
+    async def _picture(self, key, player, server, client):
         async with self.slots:
-            data = await self.client.fetch(player, server)
+            data = await client.fetch(player, server)
             image = await asyncio.to_thread(render, data)
-            if self.ttl and not data.incomplete:
+            if client is self.client and self.ttl and not data.incomplete:
                 # Expire idle cards too. The timer holds the key, never the PNG.
                 timer = asyncio.get_running_loop().call_later(self.ttl, self.cache.pop, key, None)
                 self.cache[key] = (timer, (image, data))
@@ -151,15 +157,16 @@ class Commands:
             # The timer may still be queued when a new request arrives.
             timer.cancel()
             del self.cache[key]
-        if key not in self.pending:
-            task = asyncio.create_task(self._picture(key, player, server))
-            self.pending[key] = task
+        pending_key = (self.client, key)
+        if pending_key not in self.pending:
+            task = asyncio.create_task(self._picture(key, player, server, self.client))
+            self.pending[pending_key] = task
             def done(future):
-                self.pending.pop(key, None)
+                self.pending.pop(pending_key, None)
                 if not future.cancelled():
                     future.exception()
             task.add_done_callback(done)
-        return await asyncio.shield(self.pending[key])
+        return await asyncio.shield(self.pending[pending_key])
 
     async def resolve(self, cmd):
         if cmd.args:
@@ -197,6 +204,9 @@ class Commands:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.clear_cache()
+
+    def clear_cache(self):
         for timer, _ in self.cache.values():
             timer.cancel()
         self.cache.clear()

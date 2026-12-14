@@ -99,25 +99,42 @@ class LogsPlugin(MaiBotPlugin):
         self.session = self.commands = None
         self.reviews = Reviews(self)
 
+    def _connection(self):
+        api = self.config.fflogs
+        client_id = (os.getenv("FFLOGS_CLIENT_ID") or api.client_id).strip()
+        secret = (os.getenv("FFLOGS_CLIENT_SECRET") or api.client_secret).strip()
+        return client_id, secret, api.savage_partition or None
+
     async def on_load(self):
-        settings, api = self.config.plugin, self.config.fflogs
+        settings = self.config.plugin
         if not settings.enabled:
             return
         bindings = await asyncio.to_thread(Bindings, self.ctx.paths.data_dir)
         custom = self.ctx.paths.data_dir / "raids.json"
-        raids = load_raids(custom) if custom.is_file() else load_raids()
-        client_id = (os.getenv("FFLOGS_CLIENT_ID") or api.client_id).strip()
-        secret = (os.getenv("FFLOGS_CLIENT_SECRET") or api.client_secret).strip()
+        self.raids = load_raids(custom) if custom.is_file() else load_raids()
+        client_id, secret, partition = self._connection()
         if not client_id or not secret:
             self.ctx.logger.warning("插插你的罗格斯：请配置 FF Logs Client ID 和 Client Secret。")
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12, connect=5))
-        client = Client(self.session, client_id, secret, raids, api.savage_partition or None)
+        client = Client(self.session, client_id, secret, self.raids, partition)
         self.commands = Commands(client, bindings, settings.cache_seconds)
 
     async def on_config_update(self, scope, config_data, version):
-        if scope == "self":
+        if scope != "self":
+            return
+        # The host already applied the new config. Saving a prompt or length must
+        # not unload the plugin and cancel a pending Replyer RPC.
+        if not self.config.plugin.enabled:
             await self.on_unload()
+        elif not self.commands:
             await self.on_load()
+        else:
+            current = self.commands.client
+            client_id, secret, partition = self._connection()
+            if (client_id, secret, partition) != (current.client_id, current.secret, current.partition):
+                current = Client(self.session, client_id, secret, self.raids, partition)
+            self.commands.configure(current, self.config.plugin.cache_seconds)
+            self.reviews.refresh_access()
 
     async def on_unload(self):
         commands, self.commands = self.commands, None
@@ -151,7 +168,7 @@ class LogsPlugin(MaiBotPlugin):
 
     @Tool("fflogs_review", platforms="qq",
           description="仅当有人明确想听你锐评、点评或分析最终幻想十四国服战绩时调用。"
-                      "传发起请求的原消息编号，自动识别其中真实提及的群友，否则查发言者本人。"
+                      "传发起请求的原消息编号，自动识别原文的角色和服务器、真实提及的群友或本人。"
                       "仅当原话明确写出角色和服务器时才同时填这两项。不用于普通查分或追问。"
                       "调用成功会自动发图及评价，无需另行回复。",
           parameters={"type": "object", "additionalProperties": False, "required": ["msg_id"],
@@ -166,7 +183,7 @@ class LogsPlugin(MaiBotPlugin):
             return {"success": False, "error": "当前会话无法使用战绩锐评。"}
         req = self.reviews.select(stream_id, msg_id, group_id or "", player.strip(), server.strip())
         if req is None:
-            return {"success": False, "error": "无法确认本次请求，请使用本人、真实提及的一位群友或明确的角色名和服务器。"}
+            return {"success": False, "error": "无法唯一匹配原消息，不要重复调用。请对方发送 /logs 锐评我、锐评 @群友 或锐评 角色名 服务器。"}
         error = self.reviews.start(req)
         if error:
             return {"success": False, "error": error}
@@ -197,7 +214,7 @@ class LogsPlugin(MaiBotPlugin):
                 for segment in message.get("raw_message") or []:
                     if expected is None and segment.get("type") in ("image", "picture"):
                         return STOP
-                    if expected and segment.get("type") == "text" and segment.get("data") == expected:
+                    if expected and segment.get("type") == "text" and segment.get("data") in (expected, expected + "\n"):
                         return STOP
             return PASS
         cmd = parse(message)

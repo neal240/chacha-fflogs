@@ -474,7 +474,7 @@ class Cases(unittest.IsolatedAsyncioTestCase):
                     selected_expression_ids=[], reply_tool_args=reply_args, prompt_profile="document")
                 self.requests.append(serialize_prompt_items(actual))
                 return self.response
-            if name in ("send.image", "send.text"):
+            if name in ("send.hybrid", "send.text"):
                 return {"sent": True, "message_id": str(9000 + len(self.calls))}
             raise AssertionError(name)
 
@@ -500,24 +500,23 @@ class Cases(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
         msg = await self.dispatch_review("/logs 锐评一下", B, tail="的logs")
         self.assertEqual([n for n, _ in self.calls], [
-            "chat.open_session", "maisaka.context.append", "send.image", "maisaka.reply.generate", "send.text"])
+            "chat.open_session", "maisaka.context.append", "maisaka.reply.generate", "send.hybrid"])
         self.assertEqual(self.calls[1][1]["message_id"], str(msg["message_id"]))
         self.assertTrue(self.calls[1][1]["replyable"])
-        for index in [2, 4]:
-            args = self.calls[index][1]
-            self.assertTrue(args["sync_to_maisaka_history"])
-            self.assertEqual(args["maisaka_source_kind"], "guided_reply")
-            self.assertEqual(args["stream_id"], "room")
-        self.assertEqual(self.calls[4][1]["text"], self.response["text"])
+        args = self.calls[3][1]
+        self.assertTrue(args["sync_to_maisaka_history"])
+        self.assertEqual(args["maisaka_source_kind"], "guided_reply")
+        self.assertEqual(args["stream_id"], "room")
+        self.assertEqual(args["processed_plain_text"], self.response["text"])
         self.assertEqual(len(self.http.queries), 3)
-        self.assertEqual(self.requests[0][1]["parts"][-1]["image_base64"], self.calls[2][1]["image_base64"])
+        self.assertEqual(self.requests[0][1]["parts"][-1]["image_base64"], args["segments"][1]["content"])
         self.assertIn("150～300", self.requests[0][0]["parts"][-1]["text"])
-        self.assertIn("武士", self.calls[3][1]["reference"])
-        self.assertIn("32186", self.calls[3][1]["reference"])
+        self.assertIn("武士", self.calls[2][1]["reference"])
+        self.assertIn("32186", self.calls[2][1]["reference"])
         self.assertFalse(self.p.reviews.images)
         self.assertFalse(self.p.reviews.active)
         await self.dispatch_review("/logs 锐评", B)
-        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(len(self.calls), 4)
         self.assertIn("稍后", self.adapter.sent[-1]["message"][0]["data"]["text"])
 
     async def test_private_text_only_review_custom_style(self):
@@ -552,8 +551,8 @@ class Cases(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["stop_after_execution"])
         self.assertFalse((await self.p.review_tool(**args))["success"])
         await asyncio.gather(*self.p.tasks)
-        self.assertEqual([n for n, _ in self.calls], ["send.image", "maisaka.reply.generate", "send.text"])
-        self.assertIn("示例角色", self.calls[1][1]["reference"])
+        self.assertEqual([n for n, _ in self.calls], ["maisaka.reply.generate", "send.hybrid"])
+        self.assertIn("示例角色", self.calls[0][1]["reference"])
         self.assertEqual(self.calls[-1][1]["stream_id"], "room")
 
     async def test_planner_natural_named_character_and_private_sender(self):
@@ -574,6 +573,80 @@ class Cases(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*self.p.tasks)
             self.assertIn(extra.get("player", "示例角色"), self.calls[-2][1]["reference"])
         self.assertNotIn("maisaka.context.append", [n for n, _ in self.calls])
+
+    async def test_empty_planner_payload_only_for_unique_explicit_request(self):
+        from src.plugin_runtime.component_query import ComponentQueryService
+        self.review_host()
+        ctx = NS(stream_id="room", session_id="room", platform="qq", user_id=A, group_id="", metadata={})
+        args = ComponentQueryService._build_tool_invocation_payload(NS(arguments={}), ctx)
+        msg = await self.message("锐评一下 Alice好耶 银泪湖", A, None)
+        msg["session_id"] = "room"
+        await self.p.inbound(msg)
+        self.assertFalse((await self.p.review_tool(**{**args, "stream_id": "other", "chat_id": "other"}))["success"])
+        self.assertFalse((await self.p.review_tool(**args, msg_id="wrong"))["success"])
+        self.assertFalse((await self.p.review_tool(**args, player="别人", server="银泪湖"))["success"])
+        self.assertTrue((await self.p.review_tool(**args))["stop_after_execution"])
+        await asyncio.gather(*self.p.tasks)
+        self.assertIn("Alice好耶", self.calls[0][1]["reference"])
+        self.assertFalse((await self.p.review_tool(**args))["success"])
+        for name in ("甲", "乙"):
+            other = await self.message(f"锐评一下 {name} 银泪湖", A, None)
+            other["session_id"] = "room"
+            await self.p.inbound(other)
+        self.p.reviews.cooldowns.clear()
+        self.assertFalse((await self.p.review_tool(**args))["success"])
+        self.assertTrue((await self.p.review_tool(**args, msg_id=other["message_id"]))["success"])
+        await asyncio.gather(*self.p.tasks)
+        self.assertIn("乙", self.calls[-2][1]["reference"])
+
+    async def test_save_while_generating_and_snowluma_hybrid(self):
+        from src.plugin_runtime.capabilities.core import RuntimeCoreCapabilityMixin
+        from src.plugin_runtime.host.message_utils import PluginMessageUtils
+        from src.services import send_service
+        from sl.codecs.outbound.message_codec import QQOutboundCodec
+        self.review_host()
+        original_call = self.p.ctx.call_capability
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def pause(name, **args):
+            if name == "maisaka.reply.generate":
+                started.set()
+                await resume.wait()
+            return await original_call(name, **args)
+
+        self.p.ctx.call_capability = pause
+        msg = await self.message("/logs 锐评一下 Alice好耶 银泪湖", A, None)
+        msg["session_id"] = "room"
+        self.assertEqual(await self.p.inbound(msg), plugin.STOP)
+        await asyncio.wait_for(started.wait(), 5)
+        self.assertEqual([n for n, _ in self.calls], ["chat.open_session", "maisaka.context.append"])
+        cfg = self.p.config.model_dump()
+        cfg["review"].update(min_chars=20, max_chars=100)
+        self.p.set_plugin_config(cfg)
+        await self.p.on_config_update("self", cfg, "1.2.0")
+        self.assertTrue(self.p.reviews.images)
+        resume.set()
+        await asyncio.gather(*self.p.tasks)
+        self.assertIn("150～300", self.requests[0][0]["parts"][-1]["text"])
+        self.assertEqual(self.p.config.review.max_chars, 100)
+        self.assertEqual(self.calls[-1][0], "send.hybrid")
+        args = self.calls[-1][1]
+        delivered = NS(platform_message_id="9001", post_delivery_errors=[])
+        with patch.object(send_service, "custom_reply_set_to_stream_with_message",
+                          new=AsyncMock(return_value=delivered)) as send:
+            result = await RuntimeCoreCapabilityMixin._cap_send_hybrid(
+                RuntimeCoreCapabilityMixin(), pid, "send.hybrid", args)
+            self.assertTrue(result["sent"])
+            sequence = send.await_args.kwargs["reply_set"]
+        raw = PluginMessageUtils._message_sequence_to_dict(sequence)
+        codec = QQOutboundCodec(ProfileState(SNOWLUMA_PROFILE))
+        for route in ({"user_id": A}, {"group_id": GROUP}):
+            actions = codec.build_outbound_actions({"raw_message": raw}, route)
+            self.assertEqual(len(actions), 1)
+            segments = actions[0][1]["message"]
+            self.assertEqual([s["type"] for s in segments], ["text", "image"])
+            self.assertEqual(segments[0]["data"]["text"].strip(), self.response["text"])
+            self.assertEqual(segments[1]["data"]["file"], "base64://" + args["segments"][1]["content"])
 
     async def test_review_no_records_or_binding(self):
         self.review_host()
@@ -621,6 +694,7 @@ class Cases(unittest.IsolatedAsyncioTestCase):
         self.response = {"success": False}
         await self.dispatch_review("/logs 锐评 示例角色 银泪湖")
         self.assertEqual([n for n, _ in self.calls][-1], "maisaka.reply.generate")
+        self.assertFalse(any(n.startswith("send.") for n, _ in self.calls))
         self.assertFalse(self.p.reviews.images)
         self.assertFalse(self.p.reviews.active)
         self.assertIn("没完成", self.adapter.sent[-1]["message"][0]["data"]["text"])

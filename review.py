@@ -21,6 +21,10 @@ STYLE = (
 )
 USAGE = "用法：/logs 锐评我、/logs 锐评 @群友，或 /logs 锐评 角色名 服务器"
 TOPIC = re.compile(r"锐评|点评|评价|评一评|评一下|战绩|零式|绝本|打得|打的怎么样|logs|ff14|[ranc]dps", re.I)
+DIRECT_PAIR = re.compile(
+    r"^(?:麦麦[，,\s]*)?(?:请|帮我)?(?:锐评|点评|评价|分析)(?:一下|下)?\s+"
+    r"(\S+)\s+(\S+?)(?:\s*的?\s*logs)?[。！!？?]?$", re.I)
+REVIEW_INTENT = re.compile(r"锐评|点评|评价|评一评|评一下|分析|打得怎么样|打的怎么样|logs\s*怎么样", re.I)
 
 
 class ReviewSettings(PluginConfigBase):
@@ -82,6 +86,7 @@ class Request:
     user: dict
     natural: bool = False
     segments: tuple = ()
+    explicit: bool = False
 
     @classmethod
     def from_message(cls, cmd, message, natural=False):
@@ -105,6 +110,16 @@ class Reviews:
         self.sources.clear()
         self.images.clear()
         self.active.clear()
+
+    def permitted(self, req):
+        cfg = self.owner.config.review
+        return cfg.allow_review and (not req.natural or cfg.planner) and self.owner.allowed(req.cmd)
+
+    def refresh_access(self):
+        for key, (timer, req, _) in list(self.sources.items()):
+            if not self.permitted(req):
+                timer.cancel()
+                del self.sources[key]
 
     def observe(self, msg):
         """Link Planner msg_id to the actual sender and QQ at segment, never a model-supplied QQ number."""
@@ -137,12 +152,21 @@ class Reviews:
             return
         # Keep no chat text for self/mention requests. For an explicit character,
         # require the model to point at a name and world in the original message.
-        if targets:
+        pair = DIRECT_PAIR.fullmatch(text) if not targets else None
+        if pair and valid_pair(pair.groups()) and pair[2] in SERVERS:
+            cmd = replace(cmd, args=pair.groups())
+            explicit = True
+            text = ""
+        elif targets:
+            explicit = bool(REVIEW_INTENT.search(text))
             text = ""
         elif not any(world in text for world in SERVERS):
             if "我" not in text:
                 return
+            explicit = bool(REVIEW_INTENT.search(text) and re.search(r"锐评(?:一下)?我|我的|我打", text))
             text = "我"
+        else:
+            explicit = False
         key = (str(stream), cmd.message_id)
         if key in self.sources:
             return
@@ -150,17 +174,32 @@ class Reviews:
             _, entry = self.sources.popitem(last=False)
             entry[0].cancel()
         timer = asyncio.get_running_loop().call_later(120, self.sources.pop, key, None)
-        self.sources[key] = (timer, Request.from_message(cmd, msg, True), text[:400])
+        req = replace(Request.from_message(cmd, msg, True), explicit=explicit)
+        self.sources[key] = (timer, req, text)
 
     def select(self, stream, message_id, group, player, server):
-        key = (stream, str(message_id))
+        now = asyncio.get_running_loop().time()
+        key = (stream, str(message_id or "").strip())
+        if not key[1]:
+            # Some Planner clients submit {} after tool_search. Never guess an
+            # account from a name or select among competing requests.
+            candidates = [k for k, (timer, req, _) in self.sources.items()
+                          if k[0] == stream and req.cmd.group == group and timer.when() > now
+                          and req.explicit and self.permitted(req)]
+            if len(candidates) != 1:
+                return None
+            key = candidates[0]
         source = self.sources.get(key)
-        if not source or source[0].when() <= asyncio.get_running_loop().time():
+        if not source or source[0].when() <= now:
             return None
         timer, req, text = source
-        if req.cmd.group != group or not self.owner.allowed(req.cmd):
+        if req.cmd.group != group or not self.permitted(req):
             return None
-        if player or server:
+        if req.cmd.args:
+            name, world = req.cmd.args
+            if (player and player.casefold() != name.casefold()) or (server and server != world):
+                return None
+        elif player or server:
             if (req.cmd.mention or not valid_pair((player, server)) or
                     player.casefold() not in text.casefold() or server not in text):
                 return None
@@ -178,12 +217,12 @@ class Reviews:
                 or not isinstance(args.get("chat_anlyze"), str)
                 or args.get("_replyer_prompt_profile") != "document"):
             return
-        image = self.images.get((kwargs.get("session_id"), args.get("chat_anlyze")))
-        if not image:
+        pending = self.images.get((kwargs.get("session_id"), args.get("chat_anlyze")))
+        if not pending:
             return
+        image, cfg = pending
         for item in kwargs.get("items", []):
             if item.get("item_type") == "SystemMessageItem":
-                cfg = self.owner.config.review
                 item["parts"].append({"type": "text", "text": (
                     f"\n本次是战绩锐评，保留平时的人格和语气，但不限制为短句。"
                     f"若有日常简短要求，本次以约 {cfg.min_chars}～{cfg.max_chars} 字的完整评价为准。")})
@@ -211,7 +250,7 @@ class Reviews:
         if len(self.cooldowns) > 1024:
             self.cooldowns.popitem(last=False)
         self.active.add(request.stream)
-        self.owner.spawn(self.run(request, cfg))
+        self.owner.spawn(self.run(request, cfg.model_copy()))
         return ""
 
     async def run(self, req, cfg):
@@ -227,7 +266,8 @@ class Reviews:
             error = "锐评暂时没完成，请稍后再试。"
         finally:
             self.active.discard(req.stream)
-        await self.owner.notice(req.cmd, error)
+        if self.permitted(req):
+            await self.owner.notice(req.cmd, error)
 
     async def review(self, req, cfg):
         ctx = self.owner.ctx
@@ -235,6 +275,8 @@ class Reviews:
         commands = self.owner.commands
         player, server = await commands.resolve(cmd)
         image, card = await commands.card(player, server)
+        if not self.permitted(req):
+            return
         if not any(r.score is not None or r.kills for r in card.savage + card.ultimate):
             raise QueryError("这名角色还没有可供锐评的公开战绩。")
         stream = req.stream
@@ -256,10 +298,8 @@ class Reviews:
         png = base64.b64encode(image).decode("ascii")
         material = reference(card)
         key = (stream, material)
-        self.images[key] = png
+        self.images[key] = (png, cfg)
         try:
-            if cfg.send_card:
-                await self.send(req, stream, png, image=True)
             result = await ctx.maisaka.reply.generate(
                 stream, material, format_instruction=instructions(cfg), timeout_ms=110000)
         finally:
@@ -267,16 +307,20 @@ class Reviews:
         text = str(result.get("text") or "").strip()
         if not result.get("success") or not text:
             raise RuntimeError("empty review")
-        await self.send(req, stream, text)
+        if self.permitted(req):
+            await self.send(req, stream, text, png if cfg.send_card and self.owner.config.review.send_card else None)
 
-    async def send(self, req, stream, value, image=False):
+    async def send(self, req, stream, text, png):
         owner = self.owner
-        send = owner.ctx.send.image if image else owner.ctx.send.text
         token = object()
-        owner.sending[token] = (req.cmd.route, None if image else value)
+        owner.sending[token] = (req.cmd.route, text)
         try:
-            result = await send(value, stream, return_details=True,
-                                sync_to_maisaka_history=True, maisaka_source_kind="guided_reply")
+            options = dict(return_details=True, sync_to_maisaka_history=True, maisaka_source_kind="guided_reply")
+            if png:
+                segments = [{"type": "text", "content": text + "\n"}, {"type": "image", "content": png}]
+                result = await owner.ctx.send.hybrid(segments, stream, processed_plain_text=text, **options)
+            else:
+                result = await owner.ctx.send.text(text, stream, **options)
             if not result.get("sent"):
                 raise RuntimeError("send failed")
             if result.get("message_id"):
