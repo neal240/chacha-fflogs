@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>插插你的罗格斯 · 战绩卡预览</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#10131a;color:#f1f3f8;font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+main {width:min(100%,1000px);margin:auto;container-type:inline-size}
+article {padding:0 3.2cqw;font-size:3cqw}
+header,footer,.label,.who,.job,.best,.stats,.title {display:flex;align-items:center}
+header,footer,.title {justify-content:space-between}
+header {padding:3.6cqw 0 3cqw}
+.who {gap:1.6cqw;align-items:baseline;flex-wrap:wrap;max-width:54cqw}
+h1 {font-size:5.35cqw;line-height:1.22;margin:0;overflow-wrap:anywhere;letter-spacing:-.12cqw}
+.server {color:#c6ccd5;font-size:2.9cqw}
+.stats {gap:3cqw;text-align:right}
+.stat {display:flex;flex-direction:column;gap:.5cqw;font-size:2.3cqw;color:#aeb6c4}
+.number {font-family:Bahnschrift,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+.stat b {font-size:4.05cqw;line-height:1.05;font-weight:600;color:white}
+.stat small {font-size:2.9cqw;color:#adb5c3;font-weight:400}
+section+section {margin-top:2cqw}
+.grid {display:grid;grid-template-columns:35% 20% 21% 15% 9%;align-items:center}
+.columns {height:7.85cqw;color:#b8c0ce;font-size:2.45cqw;border-bottom:.12cqw solid #414756}
+.label {gap:.75cqw}
+.label img {width:4cqw;height:4cqw}
+h2 {font-size:3.15cqw;color:#f0d9a9;letter-spacing:.05cqw;margin:0;font-weight:600}
+.label span {font-size:2.4cqw;color:#b8b8bb;margin-left:.3cqw}
+.row {height:7.85cqw;border-bottom:.1cqw solid #2a303b}
+.duty {position:relative;display:flex;align-items:center;gap:1.35cqw;height:100%;font-size:2.85cqw;font-weight:600}
+.art {position:relative;display:grid;place-items:center;width:12.4cqw;height:5.85cqw;background-size:cover;background-position:center;border-radius:.45cqw;overflow:hidden}
+.art b {display:grid;place-items:center;width:100%;height:100%;background:#060c1785;text-shadow:0 .1cqw .45cqw black;font-size:2.72cqw;letter-spacing:.025cqw}
+.job {gap:.75cqw;font-size:2.72cqw;color:#e0e4ea}
+.job img {width:4.2cqw;height:4.2cqw;object-fit:contain}
+.best {gap:1.45cqw}
+.best strong {font-size:3.85cqw;font-weight:650;width:6.35cqw;text-align:right;line-height:1}
+.track {width:10.1cqw;height:.7cqw;background:#343945;border-radius:1cqw;overflow:hidden}
+.track div {height:100%;background:currentColor;border-radius:inherit}
+.score-head {padding-left:0}
+.right {text-align:right;padding-right:.6cqw}
+.row .right {font-size:3.15cqw}
+.kills {color:#bfc7d4}
+.empty {grid-column:2/6;color:#929dad;font-size:2.58cqw}
+footer {font-size:2.27cqw;color:#9aa4b5;line-height:1.5;padding:2.5cqw 0}
+.sample {color:#f1cb87;font-size:2.3cqw}
+</style>
+<main><article>
+  <header>
+    <div class="who"><h1 id="name"></h1><span class="server" id="server"></span><span class="sample">模拟数据</span></div>
+    <div class="stats">
+      <div class="stat">零式均分<b class="number" id="average"></b></div>
+      <div class="stat">绝本记录<b class="number" id="clears"></b></div>
+    </div>
+  </header>
+  <div id="tables"></div>
+  <footer><div>插插你的罗格斯 · FF Logs</div><span>© SQUARE ENIX</span><span>GitHub · neal240/chacha-fflogs</span></footer>
+</article></main>
+<script>
+// Offline fixtures. Each row represents one encounter, with the job and rDPS
+// belonging to the same best parse. Missing results are explicit nulls.
+const preview = {
+  player:'示例角色', server:'银泪湖',
+  savage:[
+    ['M9S','致命美人',112638,34,99,32186,18],
+    ['M10S','极限兄弟',112640,41,97,31492,16],
+    ['M11S','霸王',112642,34,96,32507,12],
+    ['M12S P1','林德布鲁姆',112644,22,94,30824,10],
+    ['M12S P2','林德布鲁姆',112644,34,92,29917,8]
+  ],
+  ultimate:[
+    ['DMU','绝妖星乱舞',112658,null,null,null,null],
+    ['FRU','绝伊甸',112587,41,93,26342,6],
+    ['TOP','绝欧米茄',112518,34,98,15438,14],
+    ['DSR','绝龙诗',112469,22,87,10921,9],
+    ['TEA','绝亚历山大',112374,32,74,5283,22],
+    ['UWU','绝神兵',112296,23,96,4087,13],
+    ['UCOB','绝巴哈姆特',112261,34,99,4579,26]
+  ]
+};
+const jobs={22:'龙骑士',23:'吟游诗人',32:'暗黑骑士',34:'武士',39:'钐镰客',41:'蝰蛇剑士'};
+function grade(n){
+  return n>=100?'#edc563':n>=99?'#ff81c9':n>=95?'#ff963c':n>=75?'#bd82ff':n>=50?'#569eff':n>=25?'#4edb89':'#adb4bf';
+}
+function el(parent,tag,cls,text){
+  const node=document.createElement(tag);
+  node.className=cls;
+  if(text!=null)node.textContent=text;
+  parent.append(node);
+  return node;
+}
+function icon(parent,id){
+  const img=el(parent,'img','');
+  img.alt='';
+  img.src='assets/'+Number(id)+'.png';
+}
+function render(data){
+  const byId=id=>document.getElementById(id);
+  byId('name').textContent=data.player;
+  byId('server').textContent=data.server;
+  const scores=data.savage.map(row=>row[4]).filter(Number.isFinite);
+  const avg=scores.length?scores.reduce((sum,n)=>sum+n,0)/scores.length:null;
+  byId('average').textContent=avg==null?'—':avg.toFixed(1);
+  byId('average').style.color=avg==null?'':grade(avg);
+  byId('clears').textContent=data.ultimate.filter(row=>row[6]>0).length;
+  el(byId('clears'),'small','',' / '+data.ultimate.length);
+  byId('tables').replaceChildren();
+  for(const [heading,subtitle,id,rows] of [
+    ['当期零式','重量级',61802,data.savage],
+    ['历代绝本','历史最高',61832,data.ultimate]
+  ]){
+    const section=el(byId('tables'),'section','');
+    const top=el(section,'div','grid columns');
+    const label=el(top,'div','label');
+    icon(label,id);
+    el(label,'h2','',heading);
+    el(label,'span','',subtitle);
+    el(top,'div','','职业');
+    el(top,'div','score-head','Best %');
+    el(top,'div','right','rDPS');
+    el(top,'div','right','击杀');
+    for(const [code,title,art,job,score,dps,kills] of rows){
+      const row=el(section,'div','grid row');
+      const duty=el(row,'div','duty');
+      const pic=el(duty,'div','art');
+      pic.style.backgroundImage='url(assets/'+Number(art)+'.png)';
+      if(art===112658)pic.style.backgroundPosition='73% center';
+      el(pic,'b','number',code);
+      el(duty,'span','',title);
+      if(score==null){el(row,'div','empty','暂无公开记录');continue;}
+      const role=el(row,'div','job');
+      icon(role,62000+job);
+      el(role,'span','',jobs[job]);
+      const best=el(row,'div','best number');
+      best.style.color=grade(score);
+      el(best,'strong','',Math.floor(score));
+      el(el(best,'div','track'),'div','').style.width=score+'%';
+      el(row,'div','right number',dps==null?'—':dps.toLocaleString('en-US'));
+      el(row,'div','right number kills',kills??'—');
+    }
+  }
+}
+render(preview);
+</script>
+</html>

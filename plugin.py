@@ -1,0 +1,191 @@
+"""插插你的罗格斯 · MaiBot 1.4.11 / SnowLuma."""
+import asyncio
+import base64
+import os
+import time
+from collections import OrderedDict
+
+import aiohttp
+from maibot_sdk import Field, HookHandler, MaiBotPlugin, PluginConfigBase
+from maibot_sdk.types import HookMode, HookOrder
+
+from .commands import Bindings, Commands, QQ, parse
+from .fflogs import Client, QueryError, load_raids
+
+API = "maibot-team.snowluma-adapter.adapter.snowluma."
+PASS = {"action": "continue"}
+STOP = {"action": "abort", "custom_result": {"reason": "FF Logs 插件已接管"}}
+
+
+class Settings(PluginConfigBase):
+    enabled: bool = Field(default=True, description="启用 /logs 指令")
+    config_version: str = Field(default="1.0.0", description="配置版本")
+    cooldown: int = Field(default=5, ge=0, le=120, description="同一 QQ 查询冷却秒数")
+    cache_seconds: int = Field(default=300, ge=0, le=1800, description="战绩卡缓存秒数，0 关闭")
+    groups: list[str] = Field(default_factory=list, description="允许的群号，留空为所有已接入的群")
+    private: bool = Field(default=True, description="允许 QQ 私聊查询")
+
+
+class Credentials(PluginConfigBase):
+    client_id: str = Field(default="", description="FF Logs API Client ID")
+    client_secret: str = Field(default="", repr=False, description="FF Logs API Client Secret",
+                               json_schema_extra={"x-widget": "password"})
+    savage_partition: int = Field(default=0, ge=0, description="国服零式分区编号，0 使用最新分区")
+
+
+class Config(PluginConfigBase):
+    plugin: Settings = Field(default_factory=Settings)
+    fflogs: Credentials = Field(default_factory=Credentials)
+
+
+def remember(table, key, ttl, limit=1024):
+    now = time.monotonic()
+    if table.get(key, 0) > now:
+        return False
+    table[key] = now + ttl
+    table.move_to_end(key)
+    while len(table) > limit:
+        table.popitem(last=False)
+    return True
+
+
+class LogsPlugin(MaiBotPlugin):
+    config_model = Config
+
+    def __init__(self):
+        super().__init__()
+        self.tasks = set()
+        self.seen, self.cooldowns, self.sent = OrderedDict(), OrderedDict(), OrderedDict()
+        self.sending = {}
+        self.session = self.commands = None
+
+    async def on_load(self):
+        settings, api = self.config.plugin, self.config.fflogs
+        if not settings.enabled:
+            return
+        bindings = await asyncio.to_thread(Bindings, self.ctx.paths.data_dir)
+        custom = self.ctx.paths.data_dir / "raids.json"
+        raids = load_raids(custom) if custom.is_file() else load_raids()
+        client_id = (os.getenv("FFLOGS_CLIENT_ID") or api.client_id).strip()
+        secret = (os.getenv("FFLOGS_CLIENT_SECRET") or api.client_secret).strip()
+        if not client_id or not secret:
+            self.ctx.logger.warning("插插你的罗格斯：请配置 FF Logs Client ID 和 Client Secret。")
+        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12, connect=5))
+        client = Client(self.session, client_id, secret, raids, api.savage_partition or None)
+        self.commands = Commands(client, bindings, settings.cache_seconds)
+
+    async def on_config_update(self, scope, config_data, version):
+        if scope == "self":
+            await self.on_unload()
+            await self.on_load()
+
+    async def on_unload(self):
+        commands, self.commands = self.commands, None
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if commands:
+            await commands.close()
+        if self.session:
+            await self.session.close()
+            self.session = None
+
+    @HookHandler("chat.receive.before_process", name="logs_inbound",
+                 mode=HookMode.BLOCKING, order=HookOrder.EARLY)
+    async def inbound(self, message=None, **kwargs):
+        if not message or not self.config.plugin.enabled or message.get("platform") != "qq":
+            return PASS
+        info = message.get("message_info") or {}
+        account = str(message.get("account_id") or "")
+        sender = str((info.get("user_info") or {}).get("user_id") or "")
+        if account and account == sender:
+            # SnowLuma may relay the outgoing message before send_msg returns.
+            msg_id = str(message.get("message_id") or "")
+            if self.sent.get((account, msg_id), 0) > time.monotonic():
+                return STOP
+            group = str((info.get("group_info") or {}).get("group_id") or "")
+            for route, expected in self.sending.values():
+                if route[:2] != (account, group):
+                    continue
+                for segment in message.get("raw_message") or []:
+                    if expected is None and segment.get("type") in ("image", "picture"):
+                        return STOP
+                    if expected and segment.get("type") == "text" and segment.get("data") == expected:
+                        return STOP
+            return PASS
+        cmd = parse(message)
+        if cmd is None:
+            return PASS
+        settings = self.config.plugin
+        if (not self.commands or not QQ.fullmatch(cmd.sender) or not QQ.fullmatch(cmd.account)
+                or cmd.sender == cmd.account or not cmd.message_id):
+            return STOP
+        if cmd.group:
+            if settings.groups and cmd.group not in settings.groups:
+                return STOP
+        elif not settings.private:
+            return STOP
+        if not remember(self.seen, (cmd.route, cmd.message_id), 120):
+            return STOP
+        if len(self.tasks) >= 32:
+            return STOP
+        # A successful bind can be followed immediately by /logs.
+        action = cmd.args[0] if cmd.args and cmd.args[0] in ("绑定", "解绑", "帮助") else "query"
+        if action != "解绑" and not remember(self.cooldowns, (cmd.sender, action), settings.cooldown):
+            return STOP
+        task = asyncio.create_task(self._run(cmd, self.commands))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return STOP
+
+    async def _run(self, cmd, commands):
+        try:
+            result = await commands.handle(cmd)
+        except QueryError as exc:
+            result = str(exc)
+        except Exception as exc:
+            self.ctx.logger.error("战绩查询失败（%s）", type(exc).__name__)
+            result = "战绩查询失败，请稍后重试。"
+        try:
+            async with asyncio.timeout(30):
+                await self._send(cmd, result)
+        except Exception as exc:
+            # Never resend an unconfirmed message or fall back to the AI send path.
+            self.ctx.logger.error("SnowLuma 回执未确认（%s），请检查适配器连接与公开 API。", type(exc).__name__)
+
+    async def _api(self, name, **params):
+        result = await self.ctx.api.call(API + name, version="1", **params)
+        if isinstance(result, dict) and result.get("success") is True and "result" in result:
+            result = result["result"]
+        if not isinstance(result, dict) or result.get("success") is False:
+            raise RuntimeError("SnowLuma API unavailable")
+        return result
+
+    async def _send(self, cmd, result):
+        login = await self._api("system.get_login_info")
+        if str(login.get("user_id")) != cmd.account:
+            raise RuntimeError("SnowLuma account mismatch")
+        if isinstance(result, bytes):
+            file = "base64://" + base64.b64encode(result).decode("ascii")
+            segment = {"type": "image", "data": {"file": file, "sub_type": 0}}
+        else:
+            segment = {"type": "text", "data": {"text": result}}
+        target = ({"message_type": "group", "group_id": cmd.group} if cmd.group else
+                  {"message_type": "private", "user_id": cmd.sender})
+        token = object()
+        self.sending[token] = (cmd.route, result if isinstance(result, str) else None)
+        try:
+            response = await self._api("message.send_msg", params={**target, "message": [segment]})
+            if response.get("status") != "ok" or response.get("retcode", 0) != 0:
+                raise RuntimeError("SnowLuma rejected message")
+            sent_id = str((response.get("data") or {}).get("message_id") or "")
+            if not sent_id:
+                raise RuntimeError("No message receipt")
+            remember(self.sent, (cmd.account, sent_id), 600)
+        finally:
+            self.sending.pop(token, None)
+
+
+def create_plugin():
+    return LogsPlugin()
